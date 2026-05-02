@@ -234,10 +234,38 @@ interface CursorThinkingEvent {
     text?: string;
 }
 
+/** Token breakdown from Cursor CLI `stream-json` final `result` event */
+interface CursorStreamUsage {
+    inputTokens?: number;
+    outputTokens?: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+}
+
 interface CursorResultEvent {
     type: "result";
     subtype: string;
     duration_ms: number;
+    duration_api_ms?: number;
+    usage?: CursorStreamUsage;
+}
+
+/** Maps Cursor CLI usage into Pi `AssistantMessage.usage` (cost stays unknown → zeros). */
+function applyCursorStreamUsage(
+    target: AssistantMessage["usage"],
+    raw: CursorStreamUsage,
+): void {
+    const input = raw.inputTokens ?? 0;
+    const outputTok = raw.outputTokens ?? 0;
+    const cacheRead = raw.cacheReadTokens ?? 0;
+    const cacheWrite = raw.cacheWriteTokens ?? 0;
+    const totalTokens = input + outputTok + cacheRead + cacheWrite;
+
+    target.input = input;
+    target.output = outputTok;
+    target.cacheRead = cacheRead;
+    target.cacheWrite = cacheWrite;
+    target.totalTokens = totalTokens;
 }
 
 interface CursorEventBase {
@@ -513,6 +541,14 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                             }
                             return;
                         }
+                    }
+
+                    if (event.type === "result") {
+                        const re = event as CursorResultEvent;
+                        if (re.usage && typeof re.usage === "object") {
+                            applyCursorStreamUsage(output.usage, re.usage);
+                        }
+                        return;
                     }
 
                     // Pi supports structured toolcall_* events, but Cursor CLI's tool_call
