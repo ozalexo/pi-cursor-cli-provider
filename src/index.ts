@@ -44,6 +44,17 @@ import { type CursorToolCallPayload, renderCompletedToolCall, setRendererTheme }
 const CURSOR_SESSION_ENTRY_TYPE = "cursor-cli-session";
 const DEFAULT_CURSOR_AGENT_PATH = "agent";
 
+const LOG_PREFIX = "[pi-cursor-cli-provider]";
+
+function logExtensionError(scope: string, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof Error && error.stack) {
+        console.error(`${LOG_PREFIX} ${scope}: ${message}\n${error.stack}`);
+    } else {
+        console.error(`${LOG_PREFIX} ${scope}: ${message}`);
+    }
+}
+
 function getCursorAgentPath(): string {
     return process.env.CURSOR_AGENT_PATH ?? process.env.AGENT_PATH ?? DEFAULT_CURSOR_AGENT_PATH;
 }
@@ -343,6 +354,13 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                 output.ttft = firstTokenTime != null ? firstTokenTime - startTime : undefined;
             };
 
+            let streamEnded = false;
+            const endStream = () => {
+                if (streamEnded) return;
+                streamEnded = true;
+                stream.end();
+            };
+
             const promptTempFiles: PromptTempFiles = {
                 dir: null,
                 imageCount: 0,
@@ -501,78 +519,20 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                 if (!stdout) {
                     throw new Error("Child process has no stdout (expected pipe)");
                 }
-                const rl = createInterface({
-                    input: stdout,
-                    crlfDelay: Infinity,
-                });
 
-                rl.on("line", (line: string) => {
-                    const event = parseLine(line);
-                    if (!event) return;
+                let resolveProcessDone: (() => void) | undefined;
+                const processDone = new Promise<void>((resolve) => {
+                    resolveProcessDone = resolve;
 
-                    const cursorSessionId = getCursorSessionId(event);
-                    if (cursorSessionId) {
-                        cursorSessionState.current = cursorSessionId;
-                        if (cursorSessionState.persisted !== cursorSessionId) {
-                            cursorSessionState.pending = cursorSessionId;
-                        }
-                    }
-
-                    if (event.type === "assistant") {
-                        const ae = event as CursorAssistantEvent;
-                        for (const block of ae.message.content) {
-                            if (block.type !== "text") continue;
-                            if (!block.text.trim()) continue;
-                            appendTextDelta(block.text);
-                        }
-                        return;
-                    }
-
-                    if (event.type === "thinking") {
-                        const te = event as CursorThinkingEvent;
-                        if (te.subtype === "delta") {
-                            appendThinkingDelta(te.text ?? "");
-                            return;
-                        }
-
-                        if (te.subtype === "completed") {
-                            if (openBlock?.type === "thinking") {
-                                closeOpenBlock();
-                            }
-                            return;
-                        }
-                    }
-
-                    if (event.type === "result") {
-                        const re = event as CursorResultEvent;
-                        if (re.usage && typeof re.usage === "object") {
-                            applyCursorStreamUsage(output.usage, re.usage);
-                        }
-                        return;
-                    }
-
-                    // Pi supports structured toolcall_* events, but Cursor CLI's tool_call
-                    // stream is observational: by the time we receive it, Cursor has
-                    // already executed the tool. Emitting Pi tool calls here would cause
-                    // Pi to execute the same tool again and continue another agent turn.
-                    if (event.type === "tool_call") {
-                        const tce = event as CursorToolCallEvent;
-                        const cliKey = Object.keys(tce.tool_call)[0];
-                        if (!cliKey) return;
-                        const payload = tce.tool_call[cliKey];
-                        if (!payload) return;
-
-                        if (tce.subtype === "completed") {
-                            appendTextDelta(renderCompletedToolCall(cliKey, payload));
-                        }
-                    }
-                });
-
-                await new Promise<void>((resolve) => {
                     child.on("close", (code) => {
                         options?.signal?.removeEventListener("abort", onAbort);
 
                         closeOpenBlock();
+
+                        if (streamEnded) {
+                            resolve();
+                            return;
+                        }
 
                         if (options?.signal?.aborted) {
                             output.stopReason = "aborted";
@@ -582,7 +542,7 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                                 reason: "aborted",
                                 error: output,
                             });
-                            stream.end();
+                            endStream();
                             resolve();
                             return;
                         }
@@ -597,7 +557,7 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                                 reason: "error",
                                 error: output,
                             });
-                            stream.end();
+                            endStream();
                             resolve();
                             return;
                         }
@@ -608,12 +568,16 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                             reason: "stop",
                             message: output,
                         });
-                        stream.end();
+                        endStream();
                         resolve();
                     });
 
                     child.on("error", (err) => {
                         options?.signal?.removeEventListener("abort", onAbort);
+                        if (streamEnded) {
+                            resolve();
+                            return;
+                        }
                         output.stopReason = "error";
                         output.errorMessage = err.message;
                         setTiming();
@@ -622,24 +586,135 @@ function createStreamCursorCli(cursorSessionState: CursorSessionState) {
                             reason: "error",
                             error: output,
                         });
-                        stream.end();
+                        endStream();
                         resolve();
                     });
                 });
+
+                const rl = createInterface({
+                    input: stdout,
+                    crlfDelay: Infinity,
+                });
+
+                rl.on("line", (line: string) => {
+                    try {
+                        const event = parseLine(line);
+                        if (!event) return;
+
+                        const cursorSessionId = getCursorSessionId(event);
+                        if (cursorSessionId) {
+                            cursorSessionState.current = cursorSessionId;
+                            if (cursorSessionState.persisted !== cursorSessionId) {
+                                cursorSessionState.pending = cursorSessionId;
+                            }
+                        }
+
+                        if (event.type === "assistant") {
+                            const ae = event as CursorAssistantEvent;
+                            for (const block of ae.message.content) {
+                                if (block.type !== "text") continue;
+                                if (!block.text.trim()) continue;
+                                appendTextDelta(block.text);
+                            }
+                            return;
+                        }
+
+                        if (event.type === "thinking") {
+                            const te = event as CursorThinkingEvent;
+                            if (te.subtype === "delta") {
+                                appendThinkingDelta(te.text ?? "");
+                                return;
+                            }
+
+                            if (te.subtype === "completed") {
+                                if (openBlock?.type === "thinking") {
+                                    closeOpenBlock();
+                                }
+                                return;
+                            }
+                        }
+
+                        if (event.type === "result") {
+                            const re = event as CursorResultEvent;
+                            if (re.usage && typeof re.usage === "object") {
+                                applyCursorStreamUsage(output.usage, re.usage);
+                            }
+                            return;
+                        }
+
+                        // Pi supports structured toolcall_* events, but Cursor CLI's tool_call
+                        // stream is observational: by the time we receive it, Cursor has
+                        // already executed the tool. Emitting Pi tool calls here would cause
+                        // Pi to execute the same tool again and continue another agent turn.
+                        if (event.type === "tool_call") {
+                            const tce = event as CursorToolCallEvent;
+                            const cliKey = Object.keys(tce.tool_call)[0];
+                            if (!cliKey) return;
+                            const payload = tce.tool_call[cliKey];
+                            if (!payload) return;
+
+                            if (tce.subtype === "completed") {
+                                appendTextDelta(renderCompletedToolCall(cliKey, payload));
+                            }
+                        }
+                    } catch (error) {
+                        logExtensionError("stream-json line", error);
+                        options?.signal?.removeEventListener("abort", onAbort);
+                        try {
+                            child.kill("SIGTERM");
+                        } catch {
+                            /* ignore */
+                        }
+                        closeOpenBlock();
+                        output.stopReason = "error";
+                        output.errorMessage = error instanceof Error ? error.message : String(error);
+                        try {
+                            setTiming();
+                            stream.push({
+                                type: "error",
+                                reason: "error",
+                                error: output,
+                            });
+                            endStream();
+                        } catch (pushError) {
+                            logExtensionError("stream-json line (while emitting error event)", pushError);
+                            endStream();
+                        }
+                        resolveProcessDone?.();
+                    }
+                });
+
+                await processDone;
             } catch (error) {
                 output.stopReason = options?.signal?.aborted ? "aborted" : "error";
                 output.errorMessage = error instanceof Error ? error.message : String(error);
-                setTiming();
-                stream.push({
-                    type: "error",
-                    reason: output.stopReason,
-                    error: output,
-                });
-                stream.end();
+                try {
+                    setTiming();
+                    stream.push({
+                        type: "error",
+                        reason: output.stopReason,
+                        error: output,
+                    });
+                    endStream();
+                } catch (pushError) {
+                    logExtensionError("streamCursorCli (while emitting error event)", pushError);
+                    endStream();
+                }
             } finally {
-                await cleanupPromptTempFiles(promptTempFiles);
+                try {
+                    await cleanupPromptTempFiles(promptTempFiles);
+                } catch (error) {
+                    logExtensionError("cleanupPromptTempFiles", error);
+                }
             }
-        })();
+        })().catch((error) => {
+            logExtensionError("streamCursorCli (unhandled rejection)", error);
+            try {
+                stream.end();
+            } catch {
+                /* ignore */
+            }
+        });
 
         return stream;
     };
@@ -658,33 +733,45 @@ export default async function (pi: ExtensionAPI) {
     };
 
     pi.on("session_start", async (event, ctx) => {
-        setRendererTheme(ctx.ui.theme);
+        try {
+            setRendererTheme(ctx.ui.theme);
 
-        const restored = syncCursorSessionState(ctx, cursorSessionState);
-        if ((event.reason === "new" || event.reason === "fork") && restored) {
-            cursorSessionState.current = undefined;
-            cursorSessionState.pending = undefined;
-            persistCursorSessionId(pi, cursorSessionState, undefined);
+            const restored = syncCursorSessionState(ctx, cursorSessionState);
+            if ((event.reason === "new" || event.reason === "fork") && restored) {
+                cursorSessionState.current = undefined;
+                cursorSessionState.pending = undefined;
+                persistCursorSessionId(pi, cursorSessionState, undefined);
+            }
+        } catch (error) {
+            logExtensionError("session_start", error);
         }
     });
 
     pi.on("session_tree", async (_event, ctx) => {
-        syncCursorSessionState(ctx, cursorSessionState);
+        try {
+            syncCursorSessionState(ctx, cursorSessionState);
+        } catch (error) {
+            logExtensionError("session_tree", error);
+        }
     });
 
     pi.on("agent_end", async () => {
-        if (cursorSessionState.pending === undefined) return;
+        try {
+            if (cursorSessionState.pending === undefined) return;
 
-        const pending = cursorSessionState.pending;
-        cursorSessionState.pending = undefined;
-        persistCursorSessionId(pi, cursorSessionState, pending ?? undefined);
+            const pending = cursorSessionState.pending;
+            cursorSessionState.pending = undefined;
+            persistCursorSessionId(pi, cursorSessionState, pending ?? undefined);
+        } catch (error) {
+            logExtensionError("agent_end", error);
+        }
     });
 
     let modelDefs = STATIC_MODELS;
     try {
         modelDefs = await runAgentModels(agentPath);
-    } catch {
-        // assume CLI is not available if `agent models` fails - do not register provider
+    } catch (error) {
+        logExtensionError("runAgentModels — Cursor provider not registered", error);
         return;
     }
 
